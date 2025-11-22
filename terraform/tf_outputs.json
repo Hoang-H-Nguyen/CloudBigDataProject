@@ -1,0 +1,26 @@
+{
+  "edge_ip": {
+    "sensitive": false,
+    "type": "string",
+    "value": "34.61.218.22"
+  },
+  "master_ip": {
+    "sensitive": false,
+    "type": "string",
+    "value": "34.45.213.178"
+  },
+  "worker_ips": {
+    "sensitive": false,
+    "type": [
+      "tuple",
+      [
+        "string",
+        "string"
+      ]
+    ],
+    "value": [
+      "35.194.22.49",
+      "34.58.1.175"
+    ]
+  }
+}

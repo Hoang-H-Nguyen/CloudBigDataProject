@@ -1,0 +1,1032 @@
+---
+# Combined Ansible playbook: Spark cluster + Hadoop HDFS
+# Usage: ansible-playbook -i inventory.ini spark-hadoop-playbook.yml
+
+- name: Configure all nodes with common settings
+  hosts: all
+  become: yes
+  vars:
+    # Spark variables
+    spark_version: "3.5.7"
+    spark_hadoop_version: "3"                # Hadoop binary compatibility used by Spark
+    spark_package: "spark-{{ spark_version }}-bin-hadoop{{ spark_hadoop_version }}"
+    spark_url: "https://dlcdn.apache.org/spark/spark-{{ spark_version }}/{{ spark_package }}.tgz"
+    install_dir: /opt/spark
+    spark_user: spark
+    spark_group: spark
+    master_ip: "{{ hostvars[groups['master'][0]]['inventory_hostname'] }}"
+
+    # Hadoop (HDFS) variables
+    hadoop_version: "3.3.6"
+    hadoop_package: "hadoop-{{ hadoop_version }}"
+    hadoop_url: "https://dlcdn.apache.org/hadoop/common/{{ hadoop_package }}/{{ hadoop_package }}.tar.gz"
+    hadoop_install_dir: /opt/hadoop
+
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install required packages
+      apt:
+        name:
+          - openjdk-17-jdk
+          - openjdk-17-jdk-headless
+          - maven
+          - python3
+          - python3-pip
+          - ssh
+          - rsync
+          - wget
+          - curl
+          - vim
+          - net-tools
+        state: present
+
+    - name: Install ACL package
+      apt:
+        name: acl
+        state: present
+        update_cache: yes
+
+    - name: Create spark group
+      group:
+        name: "{{ spark_group }}"
+        state: present
+
+    - name: Create spark user
+      user:
+        name: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        shell: /bin/bash
+        createhome: yes
+        home: /home/{{ spark_user }}
+
+    - name: Create .ssh directory for spark user
+      file:
+        path: /home/{{ spark_user }}/.ssh
+        state: directory
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0700'
+
+    - name: Generate SSH key for spark user
+      openssh_keypair:
+        path: /home/{{ spark_user }}/.ssh/id_rsa
+        type: rsa
+        size: 4096
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0600'
+      become: yes
+      become_user: "{{ spark_user }}"
+
+    - name: Set up passwordless SSH for spark user (control node public key)
+      authorized_key:
+        user: "{{ spark_user }}"
+        state: present
+        key: "{{ lookup('file', '~/.ssh/id_rsa.pub') }}"
+      ignore_errors: yes
+
+    - name: Download Spark to Control Node (Local)
+      get_url:
+        url: "{{ spark_url }}"
+        dest: "/tmp/{{ spark_package }}.tgz"
+        mode: '0644'
+        timeout: 600
+      delegate_to: localhost
+      run_once: true
+      become: no
+
+    - name: Copy Spark to Remote Nodes
+      copy:
+        src: "/tmp/{{ spark_package }}.tgz"
+        dest: "/tmp/{{ spark_package }}.tgz"
+        mode: '0644'
+
+    - name: Extract Spark
+      unarchive:
+        src: /tmp/{{ spark_package }}.tgz
+        dest: /opt
+        remote_src: yes
+        creates: /opt/{{ spark_package }}
+
+    - name: Create Spark symlink
+      file:
+        src: /opt/{{ spark_package }}
+        dest: "{{ install_dir }}"
+        state: link
+
+    - name: Set ownership of Spark directory
+      file:
+        path: /opt/{{ spark_package }}
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        recurse: yes
+
+    - name: Create Spark local directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0755'
+      loop:
+        - /var/spark
+        - /var/log/spark
+        - "{{ install_dir }}/conf"
+
+    - name: Configure Spark environment variables
+      copy:
+        dest: /etc/profile.d/spark.sh
+        content: |
+          export SPARK_HOME={{ install_dir }}
+          export PATH=$PATH:{{ install_dir }}/bin:{{ install_dir }}/sbin
+          export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+          export PYSPARK_PYTHON=/usr/bin/python3
+        mode: '0644'
+
+    - name: Set spark-defaults.conf
+      copy:
+        dest: "{{ install_dir }}/conf/spark-defaults.conf"
+        content: |
+          spark.master                     spark://{{ hostvars[groups['master'][0]]['inventory_hostname'] }}:7077
+          spark.eventLog.enabled           true
+          spark.eventLog.dir               hdfs://{{ hostvars[groups['master'][0]]['ansible_default_ipv4']['address'] }}:9000/shared/spark-logs
+          spark.history.fs.logDirectory    hdfs://{{ hostvars[groups['master'][0]]['ansible_default_ipv4']['address'] }}:9000/shared/spark-logs
+          spark.executor.memory            2g
+          spark.driver.memory              2g
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0644'
+
+    - name: Copy log4j2 properties if template exists
+      copy:
+        src: "{{ install_dir }}/conf/log4j2.properties.template"
+        dest: "{{ install_dir }}/conf/log4j2.properties"
+        remote_src: yes
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0644'
+      ignore_errors: yes
+
+    - name: Install Python packages for PySpark
+      pip:
+        name:
+          - pyspark
+          - numpy
+          - pandas
+        state: present
+
+    - name: Clean up downloaded Spark archive
+      file:
+        path: /tmp/{{ spark_package }}.tgz
+        state: absent
+
+    # -------------------------
+    # Hadoop (HDFS) install on all nodes
+    # -------------------------
+
+    - name: Download Hadoop on control node
+      get_url:
+        url: "{{ hadoop_url }}"
+        dest: "/tmp/{{ hadoop_package }}.tar.gz"
+        mode: '0644'
+        timeout: 300
+      delegate_to: localhost
+      run_once: true
+      become: no
+
+    - name: Copy Hadoop to remote nodes
+      copy:
+        src: "/tmp/{{ hadoop_package }}.tar.gz"
+        dest: "/tmp/{{ hadoop_package }}.tar.gz"
+        mode: '0644'
+
+    - name: Extract Hadoop
+      unarchive:
+        src: /tmp/{{ hadoop_package }}.tar.gz
+        dest: /opt
+        remote_src: yes
+        creates: /opt/{{ hadoop_package }}
+
+    - name: Create Hadoop symlink
+      file:
+        src: /opt/{{ hadoop_package }}
+        dest: "{{ hadoop_install_dir }}"
+        state: link
+
+    - name: Create Hadoop HDFS directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0755'
+      loop:
+        - /var/hadoop
+        - /var/hadoop/hdfs
+        - /var/hadoop/hdfs/namenode
+        - /var/hadoop/hdfs/datanode
+
+    - name: Add Hadoop to PATH
+      copy:
+        dest: /etc/profile.d/hadoop.sh
+        content: |
+          export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+          export HADOOP_HOME={{ hadoop_install_dir }}
+          export PATH=$PATH:{{ hadoop_install_dir }}/bin:{{ hadoop_install_dir }}/sbin
+          export HADOOP_CONF_DIR={{ hadoop_install_dir }}/etc/hadoop
+        mode: '0644'
+
+    - name: Configure core-site.xml
+      copy:
+        dest: "{{ hadoop_install_dir }}/etc/hadoop/core-site.xml"
+        content: |-
+          <?xml version="1.0"?>
+          <?xml-stylesheet type="text/xsl" href="configuration.xsl"?>
+          <configuration>
+            <property>
+              <name>fs.defaultFS</name>
+              <value>hdfs://{{ hostvars[groups['master'][0]]['ansible_default_ipv4']['address'] }}:9000</value>
+            </property>
+          </configuration>
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0644'
+
+    - name: Configure hdfs-site.xml
+      copy:
+        dest: "{{ hadoop_install_dir }}/etc/hadoop/hdfs-site.xml"
+        content: |-
+          <?xml version="1.0"?>
+          <?xml-stylesheet type="text/xsl" href="configuration.xsl"?>
+          <configuration>
+            <property>
+              <name>dfs.replication</name>
+              <value>2</value>
+            </property>
+            <property>
+              <name>dfs.namenode.name.dir</name>
+              <value>file:/var/hadoop/hdfs/namenode</value>
+            </property>
+            <property>
+              <name>dfs.datanode.data.dir</name>
+              <value>file:/var/hadoop/hdfs/datanode</value>
+            </property>
+          </configuration>
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0644'
+
+    - name: Configure yarn-site.xml (minimal, optional)
+      copy:
+        dest: "{{ hadoop_install_dir }}/etc/hadoop/yarn-site.xml"
+        content: |-
+          <?xml version="1.0"?>
+          <configuration>
+            <property>
+              <name>yarn.nodemanager.aux-services</name>
+              <value>mapreduce_shuffle</value>
+            </property>
+          </configuration>
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0644'
+
+    - name: Clean up downloaded Hadoop archive
+      file:
+        path: /tmp/{{ hadoop_package }}.tar.gz
+        state: absent
+
+# -------------------------
+# Configure Spark Master
+# -------------------------
+- name: Configure Spark Master
+  hosts: master
+  become: yes
+  vars:
+    spark_user: spark
+    spark_group: spark
+    install_dir: /opt/spark
+    hadoop_install_dir: /opt/hadoop
+
+  tasks:
+    - name: Create workers file
+      copy:
+        dest: "{{ install_dir }}/conf/workers"
+        content: |-
+          {% for host in groups['workers'] %}
+          {{ hostvars[host]['inventory_hostname'] }}
+          {% endfor %}
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0644'
+
+    - name: Configure spark-env.sh for master
+      copy:
+        dest: "{{ install_dir }}/conf/spark-env.sh"
+        content: |-
+          #!/usr/bin/env bash
+          export SPARK_MASTER_HOST={{ ansible_default_ipv4.address }}
+          export SPARK_MASTER_PORT=7077
+          export SPARK_MASTER_WEBUI_PORT=8080
+          export SPARK_LOCAL_DIRS=/var/spark
+          export SPARK_WORKER_CORES=2
+          export SPARK_WORKER_MEMORY=4g
+          export SPARK_WORKER_INSTANCES=1
+          export SPARK_LOG_DIR=/var/log/spark
+          export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+          export HADOOP_CONF_DIR={{ hadoop_install_dir }}/etc/hadoop
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0755'
+
+    - name: Create systemd service for Spark Master
+      copy:
+        dest: /etc/systemd/system/spark-master.service
+        content: |-
+          [Unit]
+          Description=Apache Spark Master
+          After=network.target
+
+          [Service]
+          Type=forking
+          User={{ spark_user }}
+          Group={{ spark_group }}
+          Environment="SPARK_HOME={{ install_dir }}"
+          Environment="JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64"
+          ExecStart={{ install_dir }}/sbin/start-master.sh
+          ExecStop={{ install_dir }}/sbin/stop-master.sh
+          Restart=on-failure
+          RestartSec=10
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+
+    - name: Create systemd service for Spark History Server
+      copy:
+        dest: /etc/systemd/system/spark-history.service
+        content: |-
+          [Unit]
+          Description=Apache Spark History Server
+          After=network.target spark-master.service
+
+          [Service]
+          Type=forking
+          User={{ spark_user }}
+          Group={{ spark_group }}
+          Environment="SPARK_HOME={{ install_dir }}"
+          Environment="JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64"
+          ExecStart={{ install_dir }}/sbin/start-history-server.sh
+          ExecStop={{ install_dir }}/sbin/stop-history-server.sh
+          Restart=on-failure
+          RestartSec=10
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+
+    - name: Reload systemd daemon
+      systemd:
+        daemon_reload: yes
+
+    - name: Enable and start Spark Master service
+      systemd:
+        name: spark-master
+        enabled: yes
+        state: started
+
+    - name: Enable and start Spark History Server
+      systemd:
+        name: spark-history
+        enabled: yes
+        state: started
+
+    - name: Wait for Spark Master to start
+      wait_for:
+        host: "{{ ansible_default_ipv4.address }}"
+        port: 7077
+        delay: 5
+        timeout: 60
+
+    - name: Display Master UI URL
+      debug:
+        msg: "Spark Master UI available at http://{{ inventory_hostname }}:8080"
+
+# -------------------------
+# Configure Spark Workers
+# -------------------------
+- name: Configure Spark Workers
+  hosts: workers
+  become: yes
+  vars:
+    spark_user: spark
+    spark_group: spark
+    install_dir: /opt/spark
+    hadoop_install_dir: /opt/hadoop
+
+  tasks:
+    - name: Configure spark-env.sh for workers
+      copy:
+        dest: "{{ install_dir }}/conf/spark-env.sh"
+        content: |-
+          #!/usr/bin/env bash
+          export SPARK_MASTER_HOST={{ hostvars[groups['master'][0]]['ansible_default_ipv4']['address'] }}
+          export SPARK_MASTER_PORT=7077
+          export SPARK_WORKER_CORES=2
+          export SPARK_WORKER_MEMORY=4g
+          export SPARK_WORKER_INSTANCES=1
+          export SPARK_LOCAL_DIRS=/var/spark
+          export SPARK_LOG_DIR=/var/log/spark
+          export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+          export HADOOP_CONF_DIR={{ hadoop_install_dir }}/etc/hadoop
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0755'
+
+    - name: Create systemd service for Spark Worker
+      copy:
+        dest: /etc/systemd/system/spark-worker.service
+        content: |-
+          [Unit]
+          Description=Apache Spark Worker
+          After=network.target
+
+          [Service]
+          Type=forking
+          User={{ spark_user }}
+          Group={{ spark_group }}
+          Environment="SPARK_HOME={{ install_dir }}"
+          Environment="JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64"
+          ExecStart={{ install_dir }}/sbin/start-worker.sh spark://{{ hostvars[groups['master'][0]]['inventory_hostname'] }}:7077
+          ExecStop={{ install_dir }}/sbin/stop-worker.sh
+          Restart=on-failure
+          RestartSec=10
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+
+    - name: Reload systemd daemon
+      systemd:
+        daemon_reload: yes
+
+    - name: Enable and start Spark Worker service
+      systemd:
+        name: spark-worker
+        enabled: yes
+        state: started
+
+    - name: Wait for Spark Worker to start
+      wait_for:
+        port: 8081
+        delay: 5
+        timeout: 60
+
+# -------------------------
+# Configure Edge Node
+# -------------------------
+- name: Configure Edge Node
+  hosts: edge
+  become: yes
+  vars:
+    spark_user: spark
+    spark_group: spark
+    install_dir: /opt/spark
+    hadoop_install_dir: /opt/hadoop
+
+  tasks:
+    - name: Configure spark-env.sh for edge node
+      copy:
+        dest: "{{ install_dir }}/conf/spark-env.sh"
+        content: |-
+          #!/usr/bin/env bash
+          export SPARK_MASTER_HOST={{ hostvars[groups['master'][0]]['ansible_default_ipv4']['address'] }}
+          export SPARK_MASTER_PORT=7077
+          export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+          export HADOOP_CONF_DIR={{ hadoop_install_dir }}/etc/hadoop
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0755'
+
+    - name: Create sample data directory
+      file:
+        path: /home/{{ spark_user }}/data
+        state: directory
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0755'
+
+    - name: Create scripts directory
+      file:
+        path: /home/{{ spark_user }}/scripts
+        state: directory
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0755'
+
+    - name: Create Java project directory
+      file:
+        path: /home/{{ spark_user }}/wordcount-project
+        state: directory
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0755'
+
+    - name: Create Maven project structure
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0755'
+      loop:
+        - /home/{{ spark_user }}/wordcount-project/src/main/java/com/spark/wordcount
+        - /home/{{ spark_user }}/wordcount-project/src/main/resources
+
+    - name: Create pom.xml for WordCount
+      copy:
+        dest: /home/{{ spark_user }}/wordcount-project/pom.xml
+        content: |-
+          <?xml version="1.0" encoding="UTF-8"?>
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 
+                   http://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+
+              <groupId>com.spark</groupId>
+              <artifactId>wordcount</artifactId>
+              <version>1.0-SNAPSHOT</version>
+              <packaging>jar</packaging>
+
+              <name>Spark WordCount</name>
+
+              <properties>
+                  <maven.compiler.source>17</maven.compiler.source>
+                  <maven.compiler.target>17</maven.compiler.target>
+                  <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+                  <spark.version>3.4.1</spark.version>
+                  <scala.binary.version>2.12</scala.binary.version>
+              </properties>
+
+              <dependencies>
+                  <dependency>
+                      <groupId>org.apache.spark</groupId>
+                      <artifactId>spark-core_${scala.binary.version}</artifactId>
+                      <version>${spark.version}</version>
+                      <scope>provided</scope>
+                  </dependency>
+                  <dependency>
+                      <groupId>org.apache.spark</groupId>
+                      <artifactId>spark-sql_${scala.binary.version}</artifactId>
+                      <version>${spark.version}</version>
+                      <scope>provided</scope>
+                  </dependency>
+              </dependencies>
+
+              <build>
+                  <plugins>
+                      <plugin>
+                          <groupId>org.apache.maven.plugins</groupId>
+                          <artifactId>maven-compiler-plugin</artifactId>
+                          <version>3.11.0</version>
+                          <configuration>
+                              <source>17</source>
+                              <target>17</target>
+                          </configuration>
+                      </plugin>
+                      <plugin>
+                          <groupId>org.apache.maven.plugins</groupId>
+                          <artifactId>maven-shade-plugin</artifactId>
+                          <version>3.5.0</version>
+                          <executions>
+                              <execution>
+                                  <phase>package</phase>
+                                  <goals>
+                                      <goal>shade</goal>
+                                  </goals>
+                                  <configuration>
+                                      <transformers>
+                                          <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                              <mainClass>com.spark.wordcount.WordCount</mainClass>
+                                          </transformer>
+                                      </transformers>
+                                      <filters>
+                                          <filter>
+                                              <artifact>*:*</artifact>
+                                              <excludes>
+                                                  <exclude>META-INF/*.SF</exclude>
+                                                  <exclude>META-INF/*.DSA</exclude>
+                                                  <exclude>META-INF/*.RSA</exclude>
+                                              </excludes>
+                                          </filter>
+                                      </filters>
+                                  </configuration>
+                              </execution>
+                          </executions>
+                      </plugin>
+                  </plugins>
+              </build>
+          </project>
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0644'
+
+    - name: Create WordCount Java source file
+      copy:
+        dest: /home/{{ spark_user }}/wordcount-project/src/main/java/com/spark/wordcount/WordCount.java
+        content: |-
+          package com.spark.wordcount;
+
+          import org.apache.spark.SparkConf;
+          import org.apache.spark.api.java.JavaPairRDD;
+          import org.apache.spark.api.java.JavaRDD;
+          import org.apache.spark.api.java.JavaSparkContext;
+          import scala.Tuple2;
+
+          import java.util.Arrays;
+
+          public class WordCount {
+              public static void main(String[] args) {
+                  if (args.length < 2) {
+                      System.err.println("Usage: WordCount <input_file> <output_dir>");
+                      System.exit(1);
+                  }
+
+                  String inputFile = args[0];
+                  String outputDir = args[1];
+
+                  // Create Spark configuration
+                  SparkConf conf = new SparkConf().setAppName("WordCount");
+                  JavaSparkContext sc = new JavaSparkContext(conf);
+
+                  try {
+                      // Read input file
+                      JavaRDD<String> lines = sc.textFile(inputFile);
+
+                      // Split lines into words
+                      JavaRDD<String> words = lines.flatMap(line -> 
+                          Arrays.asList(line.toLowerCase().split("\\W+")).iterator()
+                      );
+
+                      // Filter empty strings
+                      JavaRDD<String> filteredWords = words.filter(word -> !word.isEmpty());
+
+                      // Map each word to (word, 1)
+                      JavaPairRDD<String, Integer> wordPairs = filteredWords.mapToPair(
+                          word -> new Tuple2<>(word, 1)
+                      );
+
+                      // Reduce by key (word) to count occurrences
+                      JavaPairRDD<String, Integer> wordCounts = wordPairs.reduceByKey(
+                          (a, b) -> a + b
+                      );
+
+                      // Sort by count descending
+                      JavaPairRDD<String, Integer> sortedWordCounts = wordCounts.mapToPair(
+                          tuple -> new Tuple2<>(tuple._2(), tuple._1())
+                      ).sortByKey(false).mapToPair(
+                          tuple -> new Tuple2<>(tuple._2(), tuple._1())
+                      );
+
+                      // Save results
+                      sortedWordCounts.saveAsTextFile(outputDir);
+
+                      System.out.println("WordCount completed successfully!");
+                      System.out.println("Results saved to: " + outputDir);
+                      System.out.println("Total unique words: " + wordCounts.count());
+
+                  } catch (Exception e) {
+                      System.err.println("Error during WordCount execution: " + e.getMessage());
+                      e.printStackTrace();
+                      System.exit(1);
+                  } finally {
+                      sc.stop();
+                  }
+              }
+          }
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0644'
+
+    - name: Create build script
+      copy:
+        dest: /home/{{ spark_user }}/wordcount-project/build.sh
+        content: |-
+          #!/bin/bash
+          cd /home/{{ spark_user }}/wordcount-project
+          mvn clean package
+          echo "Build completed! JAR file location:"
+          ls -lh target/wordcount-1.0-SNAPSHOT.jar
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0755'
+
+    - name: Generate 1GB sample text file with specific content
+      shell: |
+        mkdir -p /home/{{ spark_user }}/data
+
+        cat <<EOF > /tmp/seed.txt
+        Apache Spark is a unified analytics engine for large-scale data processing.
+        Spark provides high-level APIs in Java, Scala, Python and R.
+        Apache Spark can process data from various sources including HDFS and cloud storage.
+        Spark is fast because it uses in-memory computation.
+        Spark Spark Spark data processing big data analytics
+        Apache Hadoop MapReduce distributed computing cluster
+        Real-time stream processing batch processing
+        EOF
+
+        yes "$(cat /tmp/seed.txt)" | head -c 1024M > /home/{{ spark_user }}/data/sample.txt
+
+        rm /tmp/seed.txt
+      args:
+        creates: /home/{{ spark_user }}/data/sample.txt
+      become: yes
+      become_user: "{{ spark_user }}"
+
+    - name: Create job submission script
+      copy:
+        dest: /home/{{ spark_user }}/scripts/submit-wordcount.sh
+        content: |-
+          #!/bin/bash
+
+          MASTER_IP="{{ hostvars[groups['master'][0]]['ansible_default_ipv4']['address'] }}"
+
+          MASTER_URL="spark://${MASTER_IP}:7077"
+          JAR_FILE="/home/{{ spark_user }}/wordcount-project/target/wordcount-1.0-SNAPSHOT.jar"
+          INPUT_FILE="hdfs://${MASTER_IP}:9000/input/sample.txt"
+          OUTPUT_DIR="hdfs://${MASTER_IP}:9000/output/wordcount-$(date +%Y%m%d-%H%M%S)"
+
+          # Check if JAR exists
+          if [ ! -f "$JAR_FILE" ]; then
+              echo "Error: JAR file not found at $JAR_FILE"
+              echo "Please build the project first: cd ~/wordcount-project && ./build.sh"
+              exit 1
+          fi
+
+          echo "Submitting WordCount job to Spark cluster..."
+          echo "Master: $MASTER_URL"
+          echo "Input: $INPUT_FILE"
+          echo "Output: $OUTPUT_DIR"
+          echo ""
+
+          {{ install_dir }}/bin/spark-submit \
+            --class com.spark.wordcount.WordCount \
+            --master $MASTER_URL \
+            --deploy-mode client \
+            --executor-memory 2g \
+            --total-executor-cores 4 \
+            $JAR_FILE $INPUT_FILE $OUTPUT_DIR
+
+          if [ $? -eq 0 ]; then
+              echo ""
+              echo "Job completed successfully!"
+              echo "Results are in: $OUTPUT_DIR"
+              echo ""
+              echo "To view results:"
+              echo "hdfs dfs -cat $OUTPUT_DIR/part-*"
+          else
+              echo ""
+              echo "Job failed!"
+          fi
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0755'
+
+    - name: Create multiple executor test script
+      copy:
+        dest: /home/{{ spark_user }}/scripts/test-executors.sh
+        content: |-
+          #!/bin/bash
+
+          MASTER_IP="{{ hostvars[groups['master'][0]]['ansible_default_ipv4']['address'] }}"
+
+          MASTER_URL="spark://${MASTER_IP}:7077"
+          JAR_FILE="/home/{{ spark_user }}/wordcount-project/target/wordcount-1.0-SNAPSHOT.jar"
+          INPUT_FILE="hdfs://${MASTER_IP}:9000/input/sample.txt"
+
+          # Test with different executor configurations
+          EXECUTOR_CONFIGS=(
+              "1:2g"
+              "2:2g"
+              "4:1g"
+          )
+
+          for config in "${EXECUTOR_CONFIGS[@]}"; do
+              CORES=$(echo $config | cut -d':' -f1)
+              MEMORY=$(echo $config | cut -d':' -f2)
+              OUTPUT_DIR="hdfs://${MASTER_IP}:9000/output/wordcount-${CORES}cores-$(date +%Y%m%d-%H%M%S)"
+
+              echo "=========================================="
+              echo "Testing with $CORES executor cores and $MEMORY memory"
+              echo "=========================================="
+
+              START_TIME=$(date +%s)
+
+              {{ install_dir }}/bin/spark-submit \
+                --class com.spark.wordcount.WordCount \
+                --master $MASTER_URL \
+                --deploy-mode client \
+                --executor-memory $MEMORY \
+                --total-executor-cores $CORES \
+                $JAR_FILE $INPUT_FILE $OUTPUT_DIR
+
+              END_TIME=$(date +%s)
+              DURATION=$((END_TIME - START_TIME))
+
+              echo "Duration: ${DURATION} seconds"
+              echo ""
+              sleep 5
+          done
+
+          echo "All tests completed!"
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0755'
+
+    - name: Build WordCount project
+      shell: |
+        cd /home/{{ spark_user }}/wordcount-project
+        mvn clean package
+      become_user: "{{ spark_user }}"
+      environment:
+        JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+      register: maven_build
+      ignore_errors: yes
+
+    - name: Display build result
+      debug:
+        msg: "{{ maven_build.stdout_lines }}"
+      when: maven_build.stdout_lines is defined
+
+    - name: Display edge node information
+      debug:
+        msg: |-
+          Edge node configured successfully!
+
+          To submit WordCount job:
+          1. SSH to edge node: ssh {{ inventory_hostname }}
+          2. Switch to spark user: sudo su - spark
+          3. Run: ./scripts/submit-wordcount.sh
+
+          To run performance tests:
+          ./scripts/test-executors.sh
+
+          Spark Master: spark://{{ hostvars[groups['master'][0]]['inventory_hostname'] }}:7077
+
+# -------------------------
+# HDFS: Format and start services on NameNode (master)
+# -------------------------
+- name: Configure and start HDFS NameNode (master)
+  hosts: master
+  become: yes
+  vars:
+    hadoop_install_dir: /opt/hadoop
+    spark_user: spark
+    spark_group: spark
+
+  tasks:
+    - name: Ensure HADOOP_CONF_DIR exists
+      file:
+        path: "{{ hadoop_install_dir }}/etc/hadoop"
+        state: directory
+
+    - name: Set JAVA_HOME in hadoop-env.sh
+      lineinfile:
+        path: "{{ hadoop_install_dir }}/etc/hadoop/hadoop-env.sh"
+        regexp: '^#? ?export JAVA_HOME='
+        line: 'export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64'
+        state: present
+      become: yes
+
+    - name: Change ownership of Hadoop installation to spark user
+      file:
+        path: "{{ hadoop_install_dir }}"
+        state: directory
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        recurse: yes
+      become: yes
+      
+    - name: Format HDFS NameNode (only if not formatted)
+      command: "{{ hadoop_install_dir }}/bin/hdfs namenode -format -force"
+      args:
+        creates: /var/hadoop/hdfs/namenode/current
+      become_user: "{{ spark_user }}"
+
+    - name: Start NameNode
+      command: "{{ hadoop_install_dir }}/sbin/hadoop-daemon.sh start namenode"
+      become_user: "{{ spark_user }}"
+      register: start_namenode
+      failed_when: 
+        - start_namenode.rc != 0
+        - '"running as process" not in start_namenode.stderr'
+      changed_when: start_namenode.rc == 0
+
+
+    - name: Start SecondaryNameNode
+      command: "{{ hadoop_install_dir }}/sbin/hadoop-daemon.sh start secondarynamenode"
+      become_user: "{{ spark_user }}"
+      register: start_secondary
+      failed_when: 
+        - start_secondary.rc != 0
+        - '"running as process" not in start_secondary.stderr'
+      changed_when: start_secondary.rc == 0
+    
+    - name: Check if Spark logs directory exists
+      command: "{{ hadoop_install_dir }}/bin/hdfs dfs -test -d /shared/spark-logs"
+      register: log_dir_check
+      failed_when: log_dir_check.rc not in [0, 1] 
+      changed_when: false
+      become_user: "{{ spark_user }}"
+
+    - name: Create Spark logs directory on HDFS
+      command: "{{ hadoop_install_dir }}/bin/hdfs dfs -mkdir -p /shared/spark-logs"
+      become_user: "{{ spark_user }}"
+      when: log_dir_check.rc != 0
+
+    - name: Set permissions for Spark logs directory
+      command: "{{ hadoop_install_dir }}/bin/hdfs dfs -chmod 1777 /shared/spark-logs"
+      become_user: "{{ spark_user }}"
+      ignore_errors: yes
+
+# -------------------------
+# HDFS: Start DataNode on master and workers
+# -------------------------
+- name: Start HDFS DataNode on master and workers
+  hosts: master,workers
+  become: yes
+  vars:
+    hadoop_install_dir: /opt/hadoop
+    spark_user: spark
+    spark_group: spark
+
+  tasks:
+    - name: Set JAVA_HOME in hadoop-env.sh
+      lineinfile:
+        path: "{{ hadoop_install_dir }}/etc/hadoop/hadoop-env.sh"
+        regexp: '^#? ?export JAVA_HOME='
+        line: 'export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64'
+        state: present
+      become: yes
+
+    - name: Ensure Hadoop logs directory ownership
+      file:
+        path: "{{ hadoop_install_dir }}/logs"
+        state: directory
+        owner: "{{ spark_user }}"
+        group: "{{ spark_group }}"
+        mode: '0755'
+      become: yes
+
+    - name: Start DataNode
+      command: "{{ hadoop_install_dir }}/sbin/hadoop-daemon.sh start datanode"
+      become_user: "{{ spark_user }}"
+      register: start_datanode
+      failed_when: 
+        - start_datanode.rc != 0
+        - '"running as process" not in start_datanode.stderr'
+      changed_when: start_datanode.rc == 0
+
+
+# -------------------------
+# Verify Cluster Status (Master)
+# -------------------------
+- name: Verify Cluster Status
+  hosts: master
+  become: yes
+  become_user: spark
+  vars:
+    install_dir: /opt/spark
+
+  tasks:
+    - name: Check cluster status
+      shell: |
+        {{ install_dir }}/bin/spark-shell --master spark://{{ inventory_hostname }}:7077 --version
+      register: spark_version_output
+      ignore_errors: yes
+
+    - name: Display cluster information
+      debug:
+        msg: |-
+          ========================================
+          Spark + Hadoop Cluster Deployment Complete!
+          ========================================
+
+          Master Node: {{ inventory_hostname }}
+          Spark Master UI: http://{{ inventory_hostname }}:8080
+          Spark History Server: http://{{ inventory_hostname }}:18080
+          HDFS NameNode UI: http://{{ inventory_hostname }}:9870
+
+          Worker Nodes:
+          {% for host in groups['workers'] %}
+          - {{ hostvars[host]['inventory_hostname'] }}
+          {% endfor %}
+
+          Edge Node: {{ hostvars[groups['edge'][0]]['inventory_hostname'] }}
+
+          ========================================
