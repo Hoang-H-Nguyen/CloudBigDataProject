@@ -1,5 +1,9 @@
-# Terraform
+```
+# Terraform specific ignores
 .terraform/
 *.tfstate
-*.tfstate.backup
-
+*.tfstate.*
+*.tfvars
+*.auto.tfvars
+.terraform.lock.hcl
+```
