@@ -1,5 +1,8 @@
-# Terraform
-.terraform/
-*.tfstate
-*.tfstate.backup
+```
+# Compiled Python files
+*.pyc
+__pycache__/
 
+# Terraform specific
+terraform/__pycache__/
+```
